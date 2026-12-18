@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
     Windows 11 cleanup tool with an interactive menu: temp files, Recycle Bin, Disk
-    Cleanup, Windows Update cache, Store/icon caches, Windows.old, DISM, DNS, restore
-    points, firewall reset and optional restart/shutdown.
+    Cleanup, Windows Update and Edge Update caches, driver installer leftovers,
+    Store/icon caches, Windows.old, DISM, servicing logs, DNS, restore points,
+    firewall reset and optional restart/shutdown.
 
 .DESCRIPTION
     Run without -Steps to open the interactive menu:
@@ -15,6 +16,8 @@
       AllUsersTemp        Temp files of every user profile                       [admin]
       WindowsTemp         %SystemRoot%\Temp                                      [admin]
       WindowsUpdateCache  %SystemRoot%\SoftwareDistribution\Download             [admin]
+      EdgeUpdateCache     Installers downloaded by Edge Update (Edge, WebView2)  [admin]
+      DriverLeftovers     C:\NVIDIA and C:\AMD left by driver installers         [admin]
       RecycleBin          Empty the Recycle Bin on all drives
       StoreCache          Reset the Microsoft Store cache (WSReset.exe)
       IconCache           Delete the icon cache and restart Explorer
@@ -22,6 +25,8 @@
       WindowsOld          Remove Windows.old (previous Windows installation)     [admin]
       DismCleanup         DISM /StartComponentCleanup (WinSxS)                   [admin]
       RestorePoints       Delete all but the newest restore point (system drive) [admin]
+      RestorePointsAll    Turn off System Restore, delete ALL restore points     [admin]
+      WindowsLogs         CBS and DISM logs in %SystemRoot%\Logs                 [admin]
       FlushDns            Flush the DNS resolver cache
       FirewallReset       Back up, then reset Windows Firewall to defaults       [admin]
 
@@ -42,7 +47,8 @@
     Default: 0 (delete everything that is not in use).
 
 .PARAMETER LogPath
-    Log file path. Default: .\logs\cleanup_<timestamp>.log next to the script.
+    Log file path. Default: .\logs\cleanup_<timestamp>.log next to the script, or
+    %TEMP%\Win11Cleanup\logs when the script is started with irm | iex.
     Firewall backups are written to the same folder.
 
 .NOTES
@@ -52,6 +58,7 @@
     The script's own folder and its log folder are never cleaned.
 
     Exit code: 0 when all steps finished (OK, WARN or SKIP), 1 when at least one step failed.
+    Not set when started with irm | iex, where exit would close the PowerShell window.
 
 .EXAMPLE
     .\Invoke-Win11Cleanup.ps1
@@ -64,6 +71,14 @@
 .EXAMPLE
     .\Invoke-Win11Cleanup.ps1 -Steps UserTemp,WindowsTemp,RecycleBin,DiskCleanup -AfterAction Restart
     Runs the given steps unattended, then restarts the PC after 60 seconds.
+
+.EXAMPLE
+    irm https://raw.githubusercontent.com/mustafayurdakul/Win11Cleanup/main/Invoke-Win11Cleanup.ps1 | iex
+    Downloads and runs the script with the interactive menu, without saving a file.
+
+.EXAMPLE
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mustafayurdakul/Win11Cleanup/main/Invoke-Win11Cleanup.ps1))) -Steps UserTemp,DiskCleanup
+    Same, but with parameters (irm | iex cannot pass them). Run it from an elevated PowerShell.
 #>
 #Requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess)]
@@ -71,8 +86,9 @@ param(
     # Validated in Main (not ValidateSet) so "A,B" also works via powershell.exe -File.
     [ArgumentCompleter({
             $wordToComplete = $args[2]
-            'UserTemp', 'AllUsersTemp', 'WindowsTemp', 'WindowsUpdateCache', 'RecycleBin', 'StoreCache',
-            'IconCache', 'DiskCleanup', 'WindowsOld', 'DismCleanup', 'RestorePoints', 'FlushDns', 'FirewallReset' |
+            'UserTemp', 'AllUsersTemp', 'WindowsTemp', 'WindowsUpdateCache', 'EdgeUpdateCache', 'DriverLeftovers',
+            'RecycleBin', 'StoreCache', 'IconCache', 'DiskCleanup', 'WindowsOld', 'DismCleanup', 'RestorePoints',
+            'RestorePointsAll', 'WindowsLogs', 'FlushDns', 'FirewallReset' |
                 Where-Object { $_ -like "$wordToComplete*" }
         })]
     [string[]]$Steps,
@@ -98,6 +114,8 @@ $script:OutputDir = $null
 $script:StepIssues = @{ WARN = 0; ERROR = 0 }
 $script:CleanedPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $script:KeepPaths = @()   # this script's folder and the log folder; never cleaned (set in Main)
+# Downloaded again to restart as admin when the script was started with irm | iex (there is no file to restart).
+$script:SourceUrl = 'https://raw.githubusercontent.com/mustafayurdakul/Win11Cleanup/main/Invoke-Win11Cleanup.ps1'
 
 # Box-drawing and arrow characters are built at runtime so this file stays plain ASCII
 # (Windows PowerShell 5.1 misreads UTF-8 files without a BOM).
@@ -340,7 +358,6 @@ function Write-MenuFrame {
     $adminText = if ($State.IsAdmin) { 'Administrator: Yes' } else { 'Administrator: No' }
     $adminColor = if ($State.IsAdmin) { 'Green' } else { 'Yellow' }
     Write-BoxHeader -Title $title -Right $adminText -RightColor $adminColor -Width $Width
-    Write-TuiLine -Width $Width
 
     $group = ''
     for ($i = 0; $i -lt $State.Keys.Count; $i++) {
@@ -374,7 +391,6 @@ function Write-MenuFrame {
         Write-TuiLine -Width $Width -Segment $segments.ToArray() -PadBg $bg
     }
 
-    Write-TuiLine -Width $Width
     $segments = New-Object System.Collections.Generic.List[hashtable]
     $segments.Add((Format-Segment '  WHEN FINISHED   ' 'Cyan'))
     foreach ($option in 'None', 'Restart', 'Shutdown') {
@@ -608,6 +624,44 @@ function Clear-FolderContent {
             $Path, $deleted, (Format-Size $freed), $removedDirs, $skipped) 'OK'
 }
 
+function Clear-ExistingFolder {
+    # Cleans each folder that exists, and says so when none of them does.
+    param([Parameter(Mandatory)][string[]]$Path)
+    $found = @($Path | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    if ($found.Count -eq 0) {
+        Write-CleanupLog "Nothing to clean: $($Path -join ', ') not found." 'OK'
+        return
+    }
+    foreach ($folder in $found) { Clear-FolderContent -Path $folder }
+}
+
+function Invoke-WithServiceStopped {
+    # Stops the running services in -Name, runs -Action, then starts again only the ones it stopped.
+    # Errors from Stop-Service or -Action reach the caller, after the services were started again.
+    param([Parameter(Mandatory)][string[]]$Name, [Parameter(Mandatory)][scriptblock]$Action)
+    $stopped = @()
+    try {
+        foreach ($serviceName in $Name) {
+            $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -ne 'Stopped') {
+                Write-CleanupLog "Stopping service $serviceName..."
+                Stop-Service -Name $serviceName -Force -Confirm:$false -ErrorAction Stop
+                $stopped += $serviceName
+            }
+        }
+        & $Action
+    }
+    finally {
+        foreach ($serviceName in $stopped) {
+            try {
+                Start-Service -Name $serviceName -Confirm:$false -ErrorAction Stop
+                Write-CleanupLog "Restarted service $serviceName."
+            }
+            catch { Write-CleanupLog "Could not restart service $serviceName : $($_.Exception.Message)" 'WARN' }
+        }
+    }
+}
+
 function Clear-WindowsUpdateCache {
     [CmdletBinding(SupportsShouldProcess)]
     param()
@@ -615,29 +669,35 @@ function Clear-WindowsUpdateCache {
     $path = Join-Path $env:SystemRoot 'SoftwareDistribution\Download'
     if (-not $PSCmdlet.ShouldProcess($path, 'Stop wuauserv/bits and delete downloaded updates')) { return }
 
-    $stopped = @()
     try {
-        foreach ($name in 'wuauserv', 'bits') {
-            $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
-            if ($svc -and $svc.Status -ne 'Stopped') {
-                Write-CleanupLog "Stopping service $name..."
-                Stop-Service -Name $name -Force -Confirm:$false -ErrorAction Stop
-                $stopped += $name
-            }
-        }
-        Clear-FolderContent -Path $path -Confirm:$false
+        Invoke-WithServiceStopped -Name 'wuauserv', 'bits' -Action { Clear-FolderContent -Path $path -Confirm:$false }
     }
     catch {
         Write-CleanupLog "Windows Update cache cleanup failed: $($_.Exception.Message)" 'ERROR'
     }
-    finally {
-        foreach ($name in $stopped) {
-            try {
-                Start-Service -Name $name -Confirm:$false -ErrorAction Stop
-                Write-CleanupLog "Restarted service $name."
-            }
-            catch { Write-CleanupLog "Could not restart service $name : $($_.Exception.Message)" 'WARN' }
+}
+
+function Clear-EdgeUpdateCache {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    # Edge Update keeps the installers it downloaded for Edge and WebView2 here; often 1 GB or more.
+    $root = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeUpdate'
+    $paths = @('Download', 'Install' | ForEach-Object { Join-Path $root $_ } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    if ($paths.Count -eq 0) {
+        Write-CleanupLog 'No Edge Update cache found.' 'OK'
+        return
+    }
+    if (-not $PSCmdlet.ShouldProcess($root, 'Stop Edge Update and delete downloaded installers')) { return }
+
+    try {
+        Invoke-WithServiceStopped -Name 'edgeupdate', 'edgeupdatem' -Action {
+            foreach ($path in $paths) { Clear-FolderContent -Path $path -Confirm:$false }
         }
+    }
+    catch {
+        Write-CleanupLog "Edge Update cache cleanup failed: $($_.Exception.Message)" 'ERROR'
     }
 }
 
@@ -963,6 +1023,51 @@ function Remove-OldRestorePoint {
     Write-CleanupLog "Deleted $removed of $($old.Count) old restore point(s); kept the one from $($newest.InstallDate)." 'OK'
 }
 
+function Remove-AllRestorePoint {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $drive = $env:SystemDrive
+    try {
+        $volume = Get-CimInstance -ClassName Win32_Volume -Filter "DriveLetter='$drive'" -ErrorAction Stop
+        # Every shadow copy of the volume: restore points, and any that backup tools left behind.
+        $listShadows = { @(Get-CimInstance -ClassName Win32_ShadowCopy -ErrorAction Stop |
+                Where-Object { $_.VolumeName -eq $volume.DeviceID }) }
+        $before = @(& $listShadows).Count
+    }
+    catch {
+        Write-CleanupLog "Cannot list restore points: $($_.Exception.Message)" 'ERROR'
+        return
+    }
+
+    $target = '{0} restore point(s) and shadow copies on {1}' -f $before, $drive
+    if (-not $PSCmdlet.ShouldProcess($target, 'Turn off System Restore and delete all')) { return }
+
+    # Turn System Restore off first, so Windows does not create a new restore point right away.
+    try {
+        $result = Invoke-CimMethod -Namespace 'root/default' -ClassName 'SystemRestore' -MethodName 'Disable' `
+            -Arguments @{ Drive = "$drive\" } -ErrorAction Stop
+        if ($result.ReturnValue -eq 0) { Write-CleanupLog "System Restore turned off on $drive." 'OK' }
+        else { Write-CleanupLog "Could not turn off System Restore (return value $($result.ReturnValue))." 'WARN' }
+    }
+    catch {
+        Write-CleanupLog "Could not turn off System Restore: $($_.Exception.Message)" 'WARN'
+    }
+
+    # List again: turning System Restore off can already delete the restore points.
+    foreach ($shadow in @(& $listShadows)) {
+        try { Remove-CimInstance -InputObject $shadow -Confirm:$false -ErrorAction Stop }
+        catch { Write-Verbose "Could not delete shadow copy from $($shadow.InstallDate): $($_.Exception.Message)" }
+    }
+    $left = @(& $listShadows).Count
+    if ($left -eq 0) {
+        Write-CleanupLog "Deleted all $before restore point(s) and shadow copies on $drive." 'OK'
+    }
+    else {
+        Write-CleanupLog "$left of $before restore point(s) and shadow copies on $drive could not be deleted." 'WARN'
+    }
+}
+
 function Clear-DnsResolverCache {
     [CmdletBinding(SupportsShouldProcess)]
     param()
@@ -1052,6 +1157,16 @@ $script:StepCatalog = [ordered]@{
         Description = 'Stops Windows Update, deletes downloaded update files, then starts it again. Windows re-downloads anything it still needs.'
         Action = { Clear-WindowsUpdateCache }
     }
+    EdgeUpdateCache    = @{
+        Group = 'Files & caches'; Title = 'Edge Update download cache'; Admin = $true; Default = $false; Tags = @()
+        Description = 'Deletes installers that Edge Update downloaded for Edge and WebView2 (often 1 GB). Edge Update downloads them again when it needs them.'
+        Action = { Clear-EdgeUpdateCache }
+    }
+    DriverLeftovers    = @{
+        Group = 'Files & caches'; Title = 'Driver installer leftovers'; Admin = $true; Default = $false; Tags = @()
+        Description = 'Deletes the files in C:\NVIDIA and C:\AMD. NVIDIA and AMD driver installers unpack there and leave the files behind.'
+        Action = { Clear-ExistingFolder -Path @('NVIDIA', 'AMD' | ForEach-Object { Join-Path $env:SystemDrive $_ }) }
+    }
     RecycleBin         = @{
         Group = 'Files & caches'; Title = 'Empty Recycle Bin'; Admin = $false; Default = $true; Tags = @()
         Description = 'Permanently deletes everything in the Recycle Bin on all drives.'
@@ -1090,6 +1205,17 @@ $script:StepCatalog = [ordered]@{
         Warning = 'Restore points: all except the newest one will be deleted.'
         Action = { Remove-OldRestorePoint }
     }
+    RestorePointsAll   = @{
+        Group = 'System'; Title = 'Delete ALL restore points'; Admin = $true; Default = $false; Tags = @('caution')
+        Description = 'Turns off System Restore on the system drive and deletes all of its restore points and other shadow copies. Useful before taking a disk image.'
+        Warning = 'All restore points: System Restore is turned off and every restore point on the system drive is deleted.'
+        Action = { Remove-AllRestorePoint }
+    }
+    WindowsLogs        = @{
+        Group = 'System'; Title = 'Windows servicing logs'; Admin = $true; Default = $false; Tags = @()
+        Description = 'Deletes the CBS and DISM logs in C:\Windows\Logs. They grow with every update and DISM run. Logs in use are skipped.'
+        Action = { Clear-ExistingFolder -Path @('CBS', 'DISM' | ForEach-Object { Join-Path $env:SystemRoot "Logs\$_" }) }
+    }
     FlushDns           = @{
         Group = 'Network & security'; Title = 'Flush DNS cache'; Admin = $false; Default = $true; Tags = @()
         Description = 'Clears the DNS cache. Helps when websites do not load after DNS or network changes.'
@@ -1127,13 +1253,18 @@ function Show-CleanupMenu {
         $state.Selected[$key] = $step.Default -and ($IsAdmin -or -not $step.Admin)
     }
 
+    # Rows Write-MenuFrame draws: 10 fixed rows, plus one per group header and one per step
+    # (30 today, which fits the default 30-row console window).
+    $groupCount = @($keys | ForEach-Object { $script:StepCatalog[$_].Group } | Select-Object -Unique).Count
+    $menuHeight = 10 + $groupCount + $keys.Count
+
     try { [Console]::CursorVisible = $false } catch { Write-Verbose 'Cannot hide the cursor.' }
     try {
         $lastWidth = -1
         while ($true) {
             $width = Get-UiWidth
             $fits = $false
-            try { $fits = [Console]::WindowHeight -ge 28 } catch { $fits = $false }
+            try { $fits = [Console]::WindowHeight -ge $menuHeight } catch { $fits = $false }
             if ($width -ne $lastWidth -or -not $fits) {
                 Clear-Host
                 $lastWidth = $width
@@ -1322,22 +1453,33 @@ if (-not $interactive) {
     }
 }
 
-if ($interactive -and -not $isAdmin -and $PSCommandPath) {
+if ($interactive -and -not $isAdmin) {
     Write-Host ''
     Write-Host '  Most cleanup steps need Administrator rights.' -ForegroundColor Yellow
     if ("$(Read-Host '  Restart this script as Administrator? (Y/N)')".Trim() -match '^[Yy]') {
         $hostExe = (Get-Process -Id $PID).Path
-        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
-            '-AfterAction', $AfterAction, '-AfterActionDelay', $AfterActionDelay,
+        $commonArgs = @('-AfterAction', $AfterAction, '-AfterActionDelay', $AfterActionDelay,
             '-TempOlderThanDays', $TempOlderThanDays)
-        if ($LogPath) { $argList += @('-LogPath', "`"$LogPath`"") }
-        if ($WhatIfPreference) { $argList += '-WhatIf' }
+        if ($PSCommandPath) {
+            $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"") + $commonArgs
+            if ($LogPath) { $argList += @('-LogPath', "`"$LogPath`"") }
+            if ($WhatIfPreference) { $argList += '-WhatIf' }
+        }
+        else {
+            # Started with irm | iex: there is no file to restart, so the elevated window downloads the script again.
+            $command = "& ([scriptblock]::Create((Invoke-RestMethod '$script:SourceUrl'))) $($commonArgs -join ' ')"
+            if ($LogPath) { $command += " -LogPath '$($LogPath -replace "'", "''")'" }
+            if ($WhatIfPreference) { $command += ' -WhatIf' }
+            $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
+                [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)))
+        }
         $startArgs = @{ FilePath = $hostExe; Verb = 'RunAs'; ArgumentList = $argList; ErrorAction = 'Stop' }
         # Windows PowerShell 5.1's Start-Process has no -WhatIf; PowerShell 7 would skip it in preview mode.
         if ((Get-Command Start-Process).Parameters.ContainsKey('WhatIf')) { $startArgs['WhatIf'] = $false }
         try {
             Start-Process @startArgs
-            exit
+            # With irm | iex, exit would also close the user's PowerShell window.
+            if ($PSCommandPath) { exit } else { return }
         }
         catch {
             Write-Warning "Elevation was cancelled or failed; continuing without admin rights. ($($_.Exception.Message))"
@@ -1359,7 +1501,8 @@ if ($interactive) {
 }
 
 if (-not $LogPath) {
-    $baseDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+    # With irm | iex there is no script folder, and an elevated window starts in System32: use TEMP.
+    $baseDir = if ($PSScriptRoot) { $PSScriptRoot } else { Join-Path $env:TEMP 'Win11Cleanup' }
     $LogPath = Join-Path $baseDir ('logs\cleanup_{0:yyyyMMdd_HHmmss}.log' -f (Get-Date))
 }
 try {
@@ -1434,8 +1577,9 @@ if ($interactive) {
 }
 
 # Exit code 1 when any step failed, so Task Scheduler and other callers can notice.
+# Not with irm | iex: there, exit would close the user's PowerShell window.
 $failedCount = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
 Add-LogFileLine "=== Finished: $failedCount failed step(s) ==="
-if ($failedCount -gt 0) { exit 1 }
+if ($failedCount -gt 0 -and $PSCommandPath) { exit 1 }
 
 #endregion Main
