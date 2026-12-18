@@ -73,11 +73,11 @@
     Runs the given steps unattended, then restarts the PC after 60 seconds.
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/mustafayurdakul/Win11Cleanup/main/Invoke-Win11Cleanup.ps1 | iex
+    irm https://mustafayurdakul.github.io/Win11Cleanup | iex
     Downloads and runs the script with the interactive menu, without saving a file.
 
 .EXAMPLE
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mustafayurdakul/Win11Cleanup/main/Invoke-Win11Cleanup.ps1))) -Steps UserTemp,DiskCleanup
+    & ([scriptblock]::Create((irm https://mustafayurdakul.github.io/Win11Cleanup))) -Steps UserTemp,DiskCleanup
     Same, but with parameters (irm | iex cannot pass them). Run it from an elevated PowerShell.
 #>
 #Requires -Version 5.1
